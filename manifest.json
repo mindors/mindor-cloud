@@ -1,0 +1,18 @@
+{
+  "domain": "mindor_cloud",
+  "name": "Mindor Cloud",
+  "version": "1.0.0",
+  "config_flow": true,
+  "documentation": "",
+  "dependencies": [],
+  "codeowners": [],
+  "requirements": [
+    "aiohttp"
+  ],
+  "platforms": [
+    "switch",
+    "climate",
+    "cover",
+    "sensor"
+  ]
+}
