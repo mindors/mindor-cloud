@@ -2,6 +2,7 @@ import logging
 from typing import Any, Dict, List, Optional
 import aiohttp
 import time
+import re
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
@@ -9,6 +10,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers import entity_registry as er
+import homeassistant.helpers.device_registry as dr
+import asyncio
+from homeassistant.helpers import entity_registry as er
+import homeassistant.helpers.device_registry as dr
+import asyncio
 
 from .const import DOMAIN, SOCKET_LIST, SOCKET_POWER_LIST, API_BASE
 from .coordinator import MindorDataUpdateCoordinator
@@ -62,9 +69,10 @@ class MindorSocketEntity(CoordinatorEntity, SwitchEntity):
         self._device = device
         self._attr_name = device.get("name", "Unknown Socket")
         self._attr_unique_id = f"mindor_socket_{device.get('id', 'unknown')}"
-
         # 获取全局防抖器
         self._debouncer = get_global_debouncer()
+        # 联动调用的防重入锁
+        self._linking_lock = False
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -81,10 +89,10 @@ class MindorSocketEntity(CoordinatorEntity, SwitchEntity):
     def is_on(self) -> bool:
         """返回开关状态"""
         # 如果刚执行过命令（30秒内），优先使用本地状态
-        if hasattr(self, '_last_command_time'):
+        if hasattr(self, "_last_command_time"):
             if time.time() - self._last_command_time < 30:
                 return self._device.get("l1_state", False)
-        
+
         # 否则从coordinator获取最新设备状态
         devices = (
             self.coordinator.data if isinstance(self.coordinator.data, list) else []
@@ -120,6 +128,154 @@ class MindorSocketEntity(CoordinatorEntity, SwitchEntity):
 
         return is_available
 
+    async def _find_linked_xiaomi_switch(self) -> Optional[str]:
+        """查找关联的 xiaomi_miot 开关实体ID"""
+        try:
+            # 1) 当前实体的自定义属性（推荐）
+            linked_id = None
+            cur_state = self.hass.states.get(self.entity_id)
+            if cur_state:
+                linked_id = cur_state.attributes.get("miot_entity_id")
+
+            # 2) 设备数据中的映射字段（如有）
+            linked_id = (
+                linked_id
+                or self._device.get("miot_entity_id")
+                or self._device.get("miot_linked_entity")
+            )
+
+            # 过滤自身实体，避免自调用
+            if linked_id and linked_id == self.entity_id:
+                linked_id = None
+
+            # 校验候选ID
+            if linked_id:
+                st = self.hass.states.get(linked_id)
+                if st and linked_id.startswith("switch."):
+                    return linked_id
+
+            # 3) 设备注册表推导（通过 MAC / DID 关联到 xiaomi_miot 设备，再找其 switch）
+            registry = er.async_get(self.hass)
+            dev_reg = dr.async_get(self.hass)
+
+            mindor_id = str(
+                self._device.get("device_id") or self._device.get("id") or ""
+            )
+            _LOGGER.debug(f"当前Mindor设备ID: {mindor_id}")
+            mac_fmt = None
+            if re.fullmatch(r"[0-9A-Fa-f]{12}", mindor_id):
+                mac_fmt = dr.format_mac(mindor_id).lower()  # 形如 "80:65:99:2c:02:78"
+                _LOGGER.debug(f"格式化的MAC地址: {mac_fmt}")
+
+            xiaomi_device = None
+            _LOGGER.debug(f"开始遍历设备注册表，共 {len(dev_reg.devices)} 个设备")
+            for dev in dev_reg.devices.values():
+                # identifiers 项是形如 {('xiaomi_miot', '<unique_id>')}
+                for identifier in dev.identifiers:
+                    if len(identifier) != 2:
+                        continue
+                    dom, ident = identifier
+                    _LOGGER.debug(f"检查设备 {dev.id} 标识符: {dom} -> {ident}")
+                    if dom != "xiaomi_miot":
+                        continue
+                    val = str(ident).lower()
+                    _LOGGER.debug(f"找到米家设备 {dev.name}，标识符: {val}")
+                    # 匹配 MAC 或 DID 前缀（有些情况下 unique_id 会附加 entry.id）
+                    # 米家设备标识符格式通常是 "mac-config_entry_id" 或包含其他后缀
+                    if mac_fmt and (val.startswith(mac_fmt) or mac_fmt in val):
+                        _LOGGER.debug(f"通过MAC地址匹配到米家设备: {dev.name} (标识符: {ident})")
+                        xiaomi_device = dev
+                        break
+                    if mindor_id and (val.startswith(mindor_id.lower()) or mindor_id.lower() in val):
+                        _LOGGER.debug(f"通过DID匹配到米家设备: {dev.name} (标识符: {ident})")
+                        xiaomi_device = dev
+                        break
+                if xiaomi_device:
+                    break
+
+            # 如果没有通过MAC/DID匹配到，尝试直接查找所有米家插座设备
+            if not xiaomi_device:
+                _LOGGER.debug("未通过MAC/DID匹配到米家设备，尝试查找所有米家插座")
+                for dev in dev_reg.devices.values():
+                    for identifier in dev.identifiers:
+                        if len(identifier) != 2:
+                            continue
+                        dom, ident = identifier
+                        if dom == "xiaomi_miot":
+                            # 检查是否是插座类型的设备
+                            if dev.model and ("plug" in dev.model.lower() or "socket" in dev.model.lower() or "outlet" in dev.model.lower()):
+                                _LOGGER.debug(f"找到米家插座设备: {dev.name} (型号: {dev.model})")
+                                xiaomi_device = dev
+                                break
+                    if xiaomi_device:
+                        break
+
+            if xiaomi_device:
+                _LOGGER.debug(f"找到匹配的米家设备: {xiaomi_device.name}")
+                # 遍历实体注册表，找该设备下的 switch
+                best = None
+                for entity_id, ent in registry.entities.items():
+                    if ent.platform != "xiaomi_miot":
+                        continue
+                    if ent.device_id != xiaomi_device.id:
+                        continue
+                    if not entity_id.startswith("switch."):
+                        continue
+                    if entity_id == self.entity_id:
+                        continue
+                    _LOGGER.debug(f"找到米家开关实体: {entity_id}")
+                    # 优先选择 unique_id 以 "-2" 结尾的主开关（米家插座的主开关通常是-2）
+                    if ent.unique_id and ent.unique_id.endswith("-2"):
+                        best = entity_id
+                        _LOGGER.debug(f"选择主开关实体: {entity_id}")
+                        break
+                    # 记一个备选
+                    if not best:
+                        best = entity_id
+                if best:
+                    _LOGGER.debug(f"返回匹配的米家开关: {best}")
+                    return best
+            else:
+                _LOGGER.debug("未找到任何匹配的米家设备")
+
+            # 4) 名称兜底（平台 xiaomi_miot、域 switch、友好名称一致）
+            target_name = self._attr_name or self._device.get("name")
+            for entity_id, ent in registry.entities.items():
+                if ent.platform == "xiaomi_miot" and entity_id.startswith("switch."):
+                    st = self.hass.states.get(entity_id)
+                    if st and st.attributes.get("friendly_name") == target_name:
+                        if entity_id != self.entity_id:
+                            return entity_id
+        except Exception as e:
+            _LOGGER.debug(f"查找关联 xiaomi_miot 开关失败: {e}")
+        return None
+
+    async def _link_to_xiaomi(self, action: str) -> None:
+        """联动控制 xiaomi_miot 的开关，带防重入与轻微延迟"""
+        if self._linking_lock:
+            return
+        self._linking_lock = True
+        try:
+            # 给防抖让路，避免立刻重复触发
+            await asyncio.sleep(0.3)
+
+            linked = await self._find_linked_xiaomi_switch()
+            if not linked:
+                return
+
+            if action == "turn_on":
+                await self.hass.services.async_call(
+                    "switch", "turn_on", {"entity_id": linked}, blocking=False
+                )
+            elif action == "turn_off":
+                await self.hass.services.async_call(
+                    "switch", "turn_off", {"entity_id": linked}, blocking=False
+                )
+        except Exception as e:
+            _LOGGER.debug(f"联动控制 xiaomi_miot 失败: {e}")
+        finally:
+            self._linking_lock = False
+
     @debounce_command(interval=1.0)
     async def async_turn_on(self, **kwargs: Any) -> None:
         """打开开关"""
@@ -133,7 +289,9 @@ class MindorSocketEntity(CoordinatorEntity, SwitchEntity):
 
         if success:
             _LOGGER.info(f"插座 {self._attr_name} 已成功打开")
-            # 触发协调器更新以获取最新状态
+            # 联动控制 xiaomi_miot（如有映射）
+            await self._link_to_xiaomi("turn_on")
+            # 刷新
             await self.coordinator.async_request_refresh()
         else:
             _LOGGER.error(f"插座 {self._attr_name} 打开失败")
@@ -151,7 +309,9 @@ class MindorSocketEntity(CoordinatorEntity, SwitchEntity):
 
         if success:
             _LOGGER.info(f"插座 {self._attr_name} 已成功关闭")
-            # 触发协调器更新以获取最新状态
+            # 联动控制 xiaomi_miot（如有映射）
+            await self._link_to_xiaomi("turn_off")
+            # 刷新
             await self.coordinator.async_request_refresh()
         else:
             _LOGGER.error(f"插座 {self._attr_name} 关闭失败")
