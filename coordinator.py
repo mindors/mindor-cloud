@@ -106,6 +106,9 @@ class MindorDataUpdateCoordinator(DataUpdateCoordinator):
                                 _LOGGER.info(
                                     f"设备 {device_id} 开关状态更新为: {is_on}"
                                 )
+                                
+                                # 同步控制关联的小米插座
+                                await self._sync_xiaomi_switch(device_id, is_on)
 
                             elif act_type == "power":
                                 # 电量款插座的实时功率
@@ -189,6 +192,97 @@ class MindorDataUpdateCoordinator(DataUpdateCoordinator):
 
         except Exception as e:
             _LOGGER.error(f"从WebSocket更新设备数据时出错: {e}")
+
+    async def _sync_xiaomi_switch(self, device_id: str, is_on: bool):
+        """同步控制关联的小米插座开关状态"""
+        try:
+            from homeassistant.helpers import entity_registry as er
+            from homeassistant.helpers import device_registry as dr
+            
+            # 获取注册表
+            entity_registry = er.async_get(self.hass)
+            device_registry = dr.async_get(self.hass)
+            
+            # 查找对应的Mindor开关实体
+            # 首先通过device_id在coordinator数据中找到对应的设备内部ID
+            internal_device_id = None
+            if hasattr(self, 'data') and self.data:
+                for device in self.data:
+                    if device.get('device_id') == device_id:
+                        internal_device_id = device.get('id')
+                        _LOGGER.debug(f"找到设备 {device_id} 对应的内部ID: {internal_device_id}")
+                        break
+            
+            if not internal_device_id:
+                _LOGGER.debug(f"未在coordinator数据中找到设备 {device_id}")
+                return
+            
+            mindor_entity_id = None
+            _LOGGER.debug(f"开始遍历实体注册表，查找内部ID: {internal_device_id}")
+            for entity_id, entity in entity_registry.entities.items():
+                if (entity.platform == "mindor_cloud" and 
+                    entity_id.startswith("switch.")):
+                    _LOGGER.debug(f"检查mindor-cloud开关实体 {entity_id}, unique_id: {entity.unique_id}")
+                    if entity.unique_id:
+                        # 检查unique_id是否包含内部设备ID
+                        if str(internal_device_id) in entity.unique_id:
+                            mindor_entity_id = entity_id
+                            _LOGGER.debug(f"通过内部ID匹配到实体: {entity_id}")
+                            break
+                        # 也检查是否直接包含device_id（兼容性）
+                        elif device_id in entity.unique_id:
+                            mindor_entity_id = entity_id
+                            _LOGGER.debug(f"通过device_id匹配到实体: {entity_id}")
+                            break
+            
+            if not mindor_entity_id:
+                _LOGGER.debug(f"未找到设备 {device_id} 对应的Mindor开关实体")
+                return
+                
+            # 简化方法：直接查找小米插座开关实体
+            xiaomi_entity_id = None
+            
+            # 遍历所有xiaomi_miot开关实体
+            for entity_id, entity in entity_registry.entities.items():
+                if (entity.platform == "xiaomi_miot" and 
+                    entity_id.startswith("switch.") and
+                    entity_id != mindor_entity_id):
+                    
+                    # 获取设备信息
+                    if entity.device_id:
+                        xiaomi_device = device_registry.async_get(entity.device_id)
+                        if xiaomi_device and xiaomi_device.model == "iot.plug.socn1":
+                            # 优先选择unique_id以"-2"结尾的主开关
+                            if entity.unique_id and entity.unique_id.endswith("-2"):
+                                xiaomi_entity_id = entity_id
+                                break
+                            elif not xiaomi_entity_id:
+                                xiaomi_entity_id = entity_id
+            
+            if xiaomi_entity_id:
+                # 检查小米开关当前状态，避免重复操作
+                xiaomi_state = self.hass.states.get(xiaomi_entity_id)
+                if xiaomi_state:
+                    current_xiaomi_state = xiaomi_state.state == "on"
+                    if current_xiaomi_state != is_on:
+                        # 同步小米开关状态
+                        service = "turn_on" if is_on else "turn_off"
+                        await self.hass.services.async_call(
+                            "switch", 
+                            service, 
+                            {"entity_id": xiaomi_entity_id}, 
+                            blocking=False
+                        )
+                        _LOGGER.info(f"WebSocket同步: 小米开关 {xiaomi_entity_id} 已{service}")
+                    else:
+                        _LOGGER.debug(f"小米开关 {xiaomi_entity_id} 状态已同步，无需操作")
+                else:
+                    _LOGGER.debug(f"无法获取小米开关 {xiaomi_entity_id} 的状态")
+            else:
+                _LOGGER.debug(f"设备 {device_id} 未找到关联的小米开关")
+                
+        except Exception as e:
+            _LOGGER.error(f"同步小米开关状态时出错: {e}")
 
     def _update_act_status(
         self, act_status: list, act_name: str, new_value: str
